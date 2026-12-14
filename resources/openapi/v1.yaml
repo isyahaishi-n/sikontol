@@ -1,0 +1,1504 @@
+openapi: 3.1.0
+info:
+  title: Kabar Warga API
+  version: 1.0.0
+  description: |
+    REST API untuk aplikasi mobile Kabar Warga: fitur warga (kabar, buku iuran, buku kas, kirim bukti bayar online)
+    dan panel pengurus.
+
+    ## Autentikasi
+    Endpoint warga tidak perlu login. Endpoint pengurus (`/admin/*`, `/auth/me`, `/auth/logout`) butuh token Sanctum
+    yang didapat dari `POST /auth/login`, dikirim lewat header `Authorization: Bearer <token>`.
+
+    ## Aturan umum
+    - Selalu kirim header `Accept: application/json`.
+    - Nominal uang berupa bilangan bulat dalam Rupiah (tanpa desimal).
+    - Periode bulanan memakai format `YYYY-MM`. Iuran sekali bayar tidak punya periode (`period: null`, `periods: []`).
+    - Field boolean menerima `true/false`, `1/0`, atau `"1"/"0"`. Pada `multipart/form-data` pakai `1` atau `0`.
+    - Request `PUT` yang mengunggah file (kabar, rekening) wajib dikirim sebagai `POST` `multipart/form-data` dengan
+      tambahan field `_method=PUT`, karena PHP tidak membaca body multipart pada request `PUT` asli.
+    - Saat update, flag boolean yang tidak dikirim (`is_active`, `is_pinned`, `is_popup`) dianggap `false`, sama seperti form web.
+
+    ## Error
+    | Status | Arti |
+    |---|---|
+    | 401 | Token tidak ada atau tidak valid |
+    | 404 | Data tidak ditemukan |
+    | 409 | Ditolak aturan bisnis, mis. menghapus rumah yang sudah punya catatan iuran. Body: `{ "message": "..." }` |
+    | 422 | Validasi gagal. Body: `{ "message": "...", "errors": { "field": ["..."] } }` |
+    | 429 | Terlalu banyak request (login: 6/menit, kirim bukti bayar: 10/menit) |
+servers:
+  - url: /api/v1
+    description: Host saat ini
+tags:
+  - name: Autentikasi
+    description: Login pengurus dan token API.
+  - name: Warga
+    description: Endpoint untuk warga, tanpa login.
+  - name: Bukti Bayar
+    description: Warga mengirim bukti transfer, pengurus mengeceknya.
+  - name: Admin · Pembayaran
+    description: Pencatatan iuran tunai/transfer oleh pengurus.
+  - name: Admin · Konfirmasi Bayar
+    description: Pemeriksaan bukti bayar yang dikirim warga.
+  - name: Admin · Kabar
+    description: Pengumuman, berita, kegiatan, dan info iuran.
+  - name: Admin · Rumah
+    description: Data rumah/kepala keluarga.
+  - name: Admin · Penghuni
+    description: Anggota keluarga per rumah (data Kartu Keluarga).
+  - name: Admin · Jenis Iuran
+    description: Iuran bulanan dan sekali bayar.
+  - name: Admin · Pengeluaran
+    description: Uang keluar dari kas.
+  - name: Admin · Rekening
+    description: Rekening bank dan QRIS tujuan transfer.
+  - name: Admin · Pengaturan & Pengurus
+    description: Pengaturan situs, kata sandi, dan akun pengurus.
+
+paths:
+  /auth/login:
+    post:
+      tags: [Autentikasi]
+      summary: Login dan dapatkan token API
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, device_name]
+              properties:
+                email: { type: string, format: email, example: bendahara@example.com }
+                password: { type: string, example: rahasia123 }
+                device_name: { type: string, maxLength: 100, description: 'Label token, mis. nama/model HP.', example: Pixel 8 }
+      responses:
+        '200':
+          description: Token berhasil dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string, example: 1|q2w3e4r5t6y7u8i9o0 }
+                  token_type: { type: string, example: Bearer }
+                  user: { $ref: '#/components/schemas/User' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /auth/me:
+    get:
+      tags: [Autentikasi]
+      summary: Pengurus yang sedang login
+      responses:
+        '200':
+          description: Data pengurus
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/logout:
+    post:
+      tags: [Autentikasi]
+      summary: Logout (cabut token yang sedang dipakai)
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /home:
+    get:
+      tags: [Warga]
+      summary: Isi halaman beranda
+      description: Pengaturan situs, pengumuman popup, kabar yang disematkan, kegiatan mendatang, kabar terbaru, dan progres iuran bulan ini.
+      security: []
+      responses:
+        '200':
+          description: Data beranda
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      settings: { $ref: '#/components/schemas/Settings' }
+                      popup_post:
+                        oneOf:
+                          - $ref: '#/components/schemas/Post'
+                          - type: 'null'
+                      pinned: { type: array, items: { $ref: '#/components/schemas/Post' } }
+                      upcoming: { type: array, items: { $ref: '#/components/schemas/Post' } }
+                      latest: { type: array, items: { $ref: '#/components/schemas/Post' } }
+                      progress:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            dues_type: { $ref: '#/components/schemas/DuesType' }
+                            label: { type: string, example: September 2026 }
+                            paid: { type: integer, description: Jumlah rumah aktif yang sudah bayar periode ini., example: 18 }
+                            total: { type: integer, description: Jumlah rumah aktif., example: 32 }
+  /settings:
+    get:
+      tags: [Warga]
+      summary: Pengaturan situs
+      security: []
+      responses:
+        '200':
+          description: Pengaturan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Settings' }
+  /posts:
+    get:
+      tags: [Warga]
+      summary: Daftar kabar yang sudah terbit
+      description: Kabar yang disematkan tampil paling atas, lalu yang terbaru.
+      security: []
+      parameters:
+        - { $ref: '#/components/parameters/PostCategory' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PerPage' }
+      responses:
+        '200':
+          description: Kabar per halaman
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/Post' } }
+                      categories:
+                        type: object
+                        additionalProperties: { type: string }
+                        example: { pengumuman: Pengumuman, berita: Berita, kegiatan: Kegiatan, iuran: Iuran }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /posts/{slug}:
+    get:
+      tags: [Warga]
+      summary: Detail kabar
+      security: []
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string }, example: kerja-bakti-minggu-ini }
+      responses:
+        '200':
+          description: Kabar beserta maksimal 3 kabar terkait dari kategori yang sama
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Post' }
+                  related: { type: array, items: { $ref: '#/components/schemas/Post' } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /households:
+    get:
+      tags: [Warga]
+      summary: Daftar rumah aktif
+      description: Untuk pilihan rumah di form bayar. Nomor HP dan catatan tidak ditampilkan.
+      security: []
+      responses:
+        '200':
+          description: Daftar rumah
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Household' } }
+  /dues-types:
+    get:
+      tags: [Warga]
+      summary: Daftar jenis iuran aktif
+      security: []
+      responses:
+        '200':
+          description: Jenis iuran
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/DuesType' } }
+  /bank-accounts:
+    get:
+      tags: [Warga]
+      summary: Rekening / QRIS aktif untuk transfer
+      description: Kalau daftarnya kosong, berarti pembayaran online sedang ditutup.
+      security: []
+      responses:
+        '200':
+          description: Daftar rekening
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/BankAccount' } }
+  /dues/ledger:
+    get:
+      tags: [Warga]
+      summary: Buku iuran (siapa yang sudah bayar)
+      description: |
+        Untuk iuran bulanan, `rows[].months` berisi 12 sel untuk tahun tersebut.
+        Untuk iuran sekali bayar, setiap baris langsung memuat field sel (`status`, `payment`, dst).
+        Rumah yang ditampilkan adalah rumah aktif ditambah rumah nonaktif yang punya catatan bayar untuk iuran ini.
+      security: []
+      parameters:
+        - { name: dues_type_id, in: query, schema: { type: integer }, description: Bawaan jenis iuran pertama. }
+        - { name: year, in: query, schema: { type: integer }, description: 'Harus salah satu dari `years`; bawaan tahun ini.' }
+      responses:
+        '200':
+          description: Buku iuran
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      dues_types: { type: array, items: { $ref: '#/components/schemas/DuesType' } }
+                      dues_type:
+                        oneOf:
+                          - $ref: '#/components/schemas/DuesType'
+                          - type: 'null'
+                      years: { type: array, items: { type: integer }, example: [2026, 2025] }
+                      year: { type: integer, example: 2026 }
+                      months: { type: array, items: { type: string }, example: ['2026-01', '2026-02'] }
+                      rows:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            household: { $ref: '#/components/schemas/Household' }
+                            months: { type: array, items: { $ref: '#/components/schemas/DuesCell' } }
+                            period: { type: ['string', 'null'] }
+                            period_label: { type: string }
+                            status: { $ref: '#/components/schemas/DuesStatus' }
+                            payment:
+                              oneOf:
+                                - $ref: '#/components/schemas/Payment'
+                                - type: 'null'
+  /dues/cashbook:
+    get:
+      tags: [Warga]
+      summary: Buku kas (uang masuk dan keluar per bulan)
+      security: []
+      parameters:
+        - { name: year, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: Buku kas
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      years: { type: array, items: { type: integer } }
+                      year: { type: integer }
+                      opening: { type: integer, description: Saldo bawaan dari tahun-tahun sebelumnya. }
+                      total_in: { type: integer }
+                      total_out: { type: integer }
+                      closing: { type: integer }
+                      rows:
+                        type: array
+                        description: Hanya bulan yang ada transaksinya.
+                        items:
+                          type: object
+                          properties:
+                            month: { type: string, example: '2026-09' }
+                            month_label: { type: string, example: September 2026 }
+                            in: { type: integer }
+                            out: { type: integer }
+                            balance: { type: integer }
+                      expenses: { type: array, items: { $ref: '#/components/schemas/Expense' } }
+  /households/{household}/dues/{duesType}:
+    get:
+      tags: [Warga]
+      summary: Status bayar satu rumah untuk satu jenis iuran
+      description: |
+        Dipakai untuk form bayar warga (bulan mana yang bisa dicentang) dan form catat pembayaran pengurus.
+        Hanya bulan berstatus `unpaid` yang bisa dikirim/dicatat.
+      security: []
+      parameters:
+        - { name: household, in: path, required: true, schema: { type: integer } }
+        - { name: duesType, in: path, required: true, schema: { type: integer } }
+        - { name: year, in: query, schema: { type: integer, minimum: 2000 }, description: 'Khusus iuran bulanan; bawaan tahun ini.' }
+      responses:
+        '200':
+          description: Status bayar
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      household: { $ref: '#/components/schemas/Household' }
+                      dues_type: { $ref: '#/components/schemas/DuesType' }
+                      year: { type: ['integer', 'null'] }
+                      months: { type: array, description: '12 sel untuk iuran bulanan, kosong untuk iuran sekali bayar.', items: { $ref: '#/components/schemas/DuesCell' } }
+                      once:
+                        description: Sel tunggal untuk iuran sekali bayar, null untuk iuran bulanan.
+                        oneOf:
+                          - $ref: '#/components/schemas/DuesCell'
+                          - type: 'null'
+                      recent_submissions: { type: array, description: 5 bukti bayar terakhir dari rumah ini., items: { $ref: '#/components/schemas/PaymentSubmission' } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /payment-submissions:
+    post:
+      tags: [Bukti Bayar]
+      summary: Kirim bukti transfer
+      description: |
+        Warga mengirim bukti transfer, lalu pengurus menerima atau menolaknya.
+        Bulan yang sudah lunas atau sedang menunggu konfirmasi akan ditolak dengan 422 pada field `periods`.
+        Untuk iuran sekali bayar, `periods` tidak perlu dikirim.
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [household_id, dues_type_id, bank_account_id, proof]
+              properties:
+                household_id: { type: integer }
+                dues_type_id: { type: integer }
+                'periods[]':
+                  type: array
+                  maxItems: 24
+                  items: { type: string, pattern: '^\d{4}-(0[1-9]|1[0-2])$' }
+                  description: Wajib untuk iuran bulanan. Tahun harus di rentang 5 tahun lalu sampai tahun depan.
+                bank_account_id: { type: integer, description: Rekening tujuan yang ditransfer warga. }
+                proof: { type: string, format: binary, description: 'jpg, jpeg, png, webp, heic, atau pdf; maks 5 MB.' }
+                payer_name: { type: string, maxLength: 100 }
+                phone: { type: string, maxLength: 30 }
+                note: { type: string, maxLength: 255 }
+      responses:
+        '201':
+          description: Terkirim. Simpan `data.code` untuk mengecek status nanti.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/PaymentSubmission' }
+                  message: { type: string }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /payment-submissions/{code}:
+    get:
+      tags: [Bukti Bayar]
+      summary: Cek bukti bayar lewat kodenya
+      security: []
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string }, example: K7M2QX9P, description: Tidak membedakan huruf besar/kecil. }
+      responses:
+        '200':
+          description: Bukti bayar
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/PaymentSubmission' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/payments:
+    get:
+      tags: [Admin · Pembayaran]
+      summary: Daftar pembayaran tercatat
+      parameters:
+        - { name: household_id, in: query, schema: { type: integer } }
+        - { name: dues_type_id, in: query, schema: { type: integer } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PerPage' }
+      responses:
+        '200':
+          description: Pembayaran per halaman
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/Payment' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Pembayaran]
+      summary: Catat pembayaran tunai/transfer
+      description: |
+        `amount` adalah total uang yang diterima; nilainya dibagi rata ke bulan yang dipilih (sisa pembagian masuk ke
+        bulan-bulan pertama). Bulan yang sudah tercatat dilewati dan dicantumkan di `skipped`.
+        Mengembalikan 201 kalau minimal satu bulan tercatat, 200 kalau semuanya dilewati.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [household_id, dues_type_id, amount, paid_on, method]
+              properties:
+                household_id: { type: integer }
+                dues_type_id: { type: integer }
+                periods: { type: array, items: { type: string, example: '2026-09' }, description: Wajib untuk iuran bulanan. }
+                amount: { type: integer, minimum: 0, maximum: 100000000 }
+                paid_on: { type: string, format: date, description: Hari ini atau sebelumnya. }
+                method: { type: string, enum: [tunai, transfer] }
+                note: { type: string, maxLength: 255 }
+      responses:
+        '200': { $ref: '#/components/responses/RecordResult' }
+        '201': { $ref: '#/components/responses/RecordResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/payments/{payment}:
+    delete:
+      tags: [Admin · Pembayaran]
+      summary: Hapus catatan pembayaran
+      parameters:
+        - { name: payment, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/payment-submissions:
+    get:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Daftar bukti bayar per status
+      description: 'Yang menunggu diurutkan dari yang terlama; yang sudah diproses dari yang terakhir diperiksa. `counts` berisi jumlah per status untuk badge tab.'
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/SubmissionStatus' } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PerPage' }
+      responses:
+        '200':
+          description: Bukti bayar per halaman
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/PaymentSubmission' } }
+                      counts:
+                        type: object
+                        properties:
+                          menunggu: { type: integer }
+                          diterima: { type: integer }
+                          ditolak: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /admin/payment-submissions/{submission}:
+    get:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Detail bukti bayar
+      parameters: [{ $ref: '#/components/parameters/Submission' }]
+      responses:
+        '200': { $ref: '#/components/responses/SubmissionResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/payment-submissions/{submission}/proof:
+    get:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Unduh file bukti
+      description: Mengirim file gambar atau PDF yang diunggah warga. Butuh token, jadi ambil lewat HTTP client yang membawa header Authorization, bukan URL gambar biasa.
+      parameters: [{ $ref: '#/components/parameters/Submission' }]
+      responses:
+        '200':
+          description: File bukti
+          content:
+            image/*: { schema: { type: string, format: binary } }
+            application/pdf: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/payment-submissions/{submission}/approve:
+    post:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Terima (penuh atau sebagian)
+      description: |
+        Mencatat pembayaran untuk setiap bulan yang diterima. Kirim bulan yang diterima di `periods`; kalau lebih sedikit
+        dari yang diajukan, `reject_reason` wajib diisi dan bulan sisanya kembali bisa dibayar. Iuran sekali bayar: `periods`
+        tidak perlu dikirim. Bulan yang sudah tercatat tidak dicatat dobel (dicantumkan di `skipped`).
+        409 kalau sudah diproses sebelumnya.
+      parameters: [{ $ref: '#/components/parameters/Submission' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paid_on]
+              properties:
+                paid_on: { type: string, format: date }
+                periods: { type: array, items: { type: string } }
+                reject_reason: { type: string, maxLength: 255 }
+      responses:
+        '200':
+          description: Diterima
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/PaymentSubmission' }
+                  message: { type: string }
+                  created: { type: array, items: { type: string }, example: [Januari 2026] }
+                  skipped: { type: array, items: { type: string } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/payment-submissions/{submission}/reject:
+    post:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Tolak
+      description: Warga bisa mengirim ulang. 409 kalau sudah diproses sebelumnya.
+      parameters: [{ $ref: '#/components/parameters/Submission' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reject_reason]
+              properties:
+                reject_reason: { type: string, maxLength: 255 }
+      responses:
+        '200': { $ref: '#/components/responses/SubmissionResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/payment-submissions/{submission}/cancel:
+    post:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Batalkan penerimaan
+      description: Menghapus catatan pembayaran yang dibuat saat diterima dan mengembalikan bukti bayar ke status menunggu. Hanya untuk yang sudah diterima (selain itu 409).
+      parameters: [{ $ref: '#/components/parameters/Submission' }]
+      responses:
+        '200':
+          description: Dibatalkan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/PaymentSubmission' }
+                  message: { type: string }
+                  removed_payments: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/payment-submissions/{submission}/reopen:
+    post:
+      tags: [Admin · Konfirmasi Bayar]
+      summary: Buka lagi bukti yang ditolak
+      description: Hanya untuk yang berstatus ditolak (selain itu 409).
+      parameters: [{ $ref: '#/components/parameters/Submission' }]
+      responses:
+        '200': { $ref: '#/components/responses/SubmissionResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/posts:
+    get:
+      tags: [Admin · Kabar]
+      summary: Semua kabar termasuk draf
+      description: Draf tampil paling atas, lalu yang terbaru terbit.
+      parameters:
+        - { $ref: '#/components/parameters/PostCategory' }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PerPage' }
+      responses:
+        '200':
+          description: Kabar per halaman
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/Post' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Kabar]
+      summary: Buat kabar
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/PostInput' }
+          application/json:
+            schema: { $ref: '#/components/schemas/PostInput' }
+      responses:
+        '201': { $ref: '#/components/responses/PostResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/posts/{post}:
+    parameters:
+      - { name: post, in: path, required: true, schema: { type: integer }, description: ID kabar (bukan slug). }
+    get:
+      tags: [Admin · Kabar]
+      summary: Detail kabar
+      responses:
+        '200': { $ref: '#/components/responses/PostResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Admin · Kabar]
+      summary: Ubah kabar
+      description: 'Kalau mengunggah gambar, kirim `POST` + `_method=PUT` sebagai multipart. Slug dibuat ulang kalau judul berubah.'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/PostInput' }
+          application/json:
+            schema: { $ref: '#/components/schemas/PostInput' }
+      responses:
+        '200': { $ref: '#/components/responses/PostResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin · Kabar]
+      summary: Hapus kabar beserta gambarnya
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/households:
+    get:
+      tags: [Admin · Rumah]
+      summary: Semua rumah (dengan jumlah catatan bayar)
+      responses:
+        '200':
+          description: Daftar rumah
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Household' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Rumah]
+      summary: Tambah rumah
+      requestBody: { $ref: '#/components/requestBodies/HouseholdInput' }
+      responses:
+        '201': { $ref: '#/components/responses/HouseholdResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/households/{household}:
+    parameters:
+      - { name: household, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Admin · Rumah]
+      summary: Detail rumah
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Admin · Rumah]
+      summary: Ubah data rumah
+      requestBody: { $ref: '#/components/requestBodies/HouseholdInput' }
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin · Rumah]
+      summary: Hapus rumah
+      description: 409 kalau sudah punya catatan iuran (nonaktifkan saja) atau masih ada bukti bayar yang menunggu.
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/households/{household}/members:
+    parameters:
+      - { name: household, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Admin · Penghuni]
+      summary: Anggota keluarga satu rumah
+      description: Urut dari kepala keluarga, suami, istri, anak, lalu yang lain.
+      responses:
+        '200':
+          description: Daftar anggota
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/HouseholdMember' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Admin · Penghuni]
+      summary: Tambah anggota keluarga
+      requestBody: { $ref: '#/components/requestBodies/HouseholdMemberInput' }
+      responses:
+        '201': { $ref: '#/components/responses/HouseholdMemberResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/households/{household}/members/{member}:
+    parameters:
+      - { name: household, in: path, required: true, schema: { type: integer } }
+      - { name: member, in: path, required: true, schema: { type: integer } }
+    put:
+      tags: [Admin · Penghuni]
+      summary: Ubah data anggota keluarga
+      description: 404 kalau anggota bukan milik rumah tersebut.
+      requestBody: { $ref: '#/components/requestBodies/HouseholdMemberInput' }
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdMemberResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin · Penghuni]
+      summary: Hapus anggota keluarga
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/dues-types:
+    get:
+      tags: [Admin · Jenis Iuran]
+      summary: Semua jenis iuran (dengan jumlah dan total pembayaran)
+      responses:
+        '200':
+          description: Jenis iuran
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/DuesType' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Jenis Iuran]
+      summary: Tambah jenis iuran
+      requestBody: { $ref: '#/components/requestBodies/DuesTypeInput' }
+      responses:
+        '201': { $ref: '#/components/responses/DuesTypeResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/dues-types/{duesType}:
+    parameters:
+      - { name: duesType, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Admin · Jenis Iuran]
+      summary: Detail jenis iuran
+      responses:
+        '200': { $ref: '#/components/responses/DuesTypeResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Admin · Jenis Iuran]
+      summary: Ubah jenis iuran
+      requestBody: { $ref: '#/components/requestBodies/DuesTypeInput' }
+      responses:
+        '200': { $ref: '#/components/responses/DuesTypeResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin · Jenis Iuran]
+      summary: Hapus jenis iuran
+      description: 409 kalau sudah punya catatan pembayaran (nonaktifkan saja) atau masih ada bukti bayar yang menunggu.
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/expenses:
+    get:
+      tags: [Admin · Pengeluaran]
+      summary: Daftar pengeluaran
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PerPage' }
+      responses:
+        '200':
+          description: Pengeluaran per halaman
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Paginated'
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: '#/components/schemas/Expense' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Pengeluaran]
+      summary: Catat pengeluaran
+      requestBody: { $ref: '#/components/requestBodies/ExpenseInput' }
+      responses:
+        '201': { $ref: '#/components/responses/ExpenseResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/expenses/{expense}:
+    parameters:
+      - { name: expense, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Admin · Pengeluaran]
+      summary: Detail pengeluaran
+      responses:
+        '200': { $ref: '#/components/responses/ExpenseResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Admin · Pengeluaran]
+      summary: Ubah pengeluaran
+      requestBody: { $ref: '#/components/requestBodies/ExpenseInput' }
+      responses:
+        '200': { $ref: '#/components/responses/ExpenseResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin · Pengeluaran]
+      summary: Hapus pengeluaran
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/bank-accounts:
+    get:
+      tags: [Admin · Rekening]
+      summary: Semua rekening
+      responses:
+        '200':
+          description: Daftar rekening
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/BankAccount' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Rekening]
+      summary: Tambah rekening atau QRIS
+      requestBody: { $ref: '#/components/requestBodies/BankAccountInput' }
+      responses:
+        '201': { $ref: '#/components/responses/BankAccountResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/bank-accounts/{bankAccount}:
+    parameters:
+      - { name: bankAccount, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Admin · Rekening]
+      summary: Detail rekening
+      responses:
+        '200': { $ref: '#/components/responses/BankAccountResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Admin · Rekening]
+      summary: Ubah rekening
+      description: 'Kalau mengunggah QRIS, kirim `POST` + `_method=PUT` sebagai multipart.'
+      requestBody: { $ref: '#/components/requestBodies/BankAccountInput' }
+      responses:
+        '200': { $ref: '#/components/responses/BankAccountResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin · Rekening]
+      summary: Hapus rekening beserta gambar QRIS-nya
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/settings:
+    get:
+      tags: [Admin · Pengaturan & Pengurus]
+      summary: Pengaturan situs
+      responses:
+        '200':
+          description: Pengaturan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Settings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [Admin · Pengaturan & Pengurus]
+      summary: Ubah pengaturan situs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [site_name]
+              properties:
+                site_name: { type: string, maxLength: 80 }
+                site_tagline: { type: string, maxLength: 160 }
+                address: { type: string, maxLength: 255 }
+                treasurer_contact: { type: string, maxLength: 160 }
+                payment_info: { type: string, maxLength: 500 }
+                chairman_name: { type: string, maxLength: 100 }
+                treasurer_name: { type: string, maxLength: 100 }
+                letter_code: { type: string, maxLength: 40 }
+      responses:
+        '200':
+          description: Tersimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Settings' }
+                  message: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/password:
+    put:
+      tags: [Admin · Pengaturan & Pengurus]
+      summary: Ganti kata sandi sendiri
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, password, password_confirmation]
+              properties:
+                current_password: { type: string }
+                password: { type: string, minLength: 8 }
+                password_confirmation: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/users:
+    get:
+      tags: [Admin · Pengaturan & Pengurus]
+      summary: Daftar pengurus
+      responses:
+        '200':
+          description: Daftar pengurus
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/User' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Admin · Pengaturan & Pengurus]
+      summary: Tambah pengurus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string, maxLength: 100 }
+                email: { type: string, format: email, maxLength: 160 }
+                password: { type: string, minLength: 8 }
+      responses:
+        '201':
+          description: Ditambahkan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+                  message: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /admin/users/{user}:
+    delete:
+      tags: [Admin · Pengaturan & Pengurus]
+      summary: Cabut akses pengurus
+      description: Token API-nya ikut dicabut. 409 kalau mencoba menghapus akun sendiri.
+      parameters:
+        - { name: user, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+security:
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Token dari `POST /auth/login`.
+
+  parameters:
+    Page:
+      { name: page, in: query, schema: { type: integer, minimum: 1 } }
+    PerPage:
+      { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100 }, description: 'Maks 50 untuk daftar kabar warga.' }
+    PostCategory:
+      { name: category, in: query, schema: { $ref: '#/components/schemas/PostCategory' } }
+    Submission:
+      { name: submission, in: path, required: true, schema: { type: integer }, description: ID bukti bayar (bukan kode). }
+
+  requestBodies:
+    HouseholdInput:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [number, head_name]
+            properties:
+              number: { type: string, maxLength: 30, description: Nomor rumah (unik)., example: A-7 }
+              head_name: { type: string, maxLength: 100 }
+              occupancy_status: { type: string, enum: [pemilik, kontrak], example: pemilik }
+              kk_number: { type: string, maxLength: 30, example: '3201123456780001' }
+              phone: { type: string, maxLength: 30 }
+              note: { type: string, maxLength: 1000 }
+              is_active: { type: boolean }
+    HouseholdMemberInput:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name]
+            properties:
+              nik: { type: string, maxLength: 20, example: '3201111111110001' }
+              name: { type: string, maxLength: 100 }
+              gender: { type: string, enum: [L, P] }
+              birth_place: { type: string, maxLength: 100 }
+              birth_date: { type: string, format: date, example: '1985-01-31' }
+              religion: { type: string, maxLength: 30 }
+              education: { type: string, maxLength: 50 }
+              job: { type: string, maxLength: 100 }
+              marital_status: { type: string, maxLength: 30 }
+              family_relation: { type: string, maxLength: 50, example: Kepala Keluarga }
+              occupancy_status: { type: string, enum: [pemilik, kontrak] }
+              phone: { type: string, maxLength: 30 }
+    DuesTypeInput:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name, amount, frequency]
+            properties:
+              name: { type: string, maxLength: 100 }
+              amount: { type: integer, minimum: 0, maximum: 100000000, description: Nominal per periode dalam Rupiah. }
+              frequency: { $ref: '#/components/schemas/Frequency' }
+              starts_on: { type: string, pattern: '^\d{4}-\d{2}$', description: 'Khusus bulanan (YYYY-MM). Bulan sebelumnya tidak berlaku.' }
+              due_on: { type: string, format: date, description: Khusus sekali bayar. }
+              description: { type: string, maxLength: 1000 }
+              is_active: { type: boolean }
+    ExpenseInput:
+      required: true
+      description: Kirim `multipart/form-data` kalau melampirkan nota. Untuk update dengan file, pakai `POST` + `_method=PUT`.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [spent_on, description, amount]
+            properties:
+              spent_on: { type: string, format: date, description: Hari ini atau sebelumnya. }
+              description: { type: string, maxLength: 255 }
+              category: { $ref: '#/components/schemas/ExpenseCategory' }
+              amount: { type: integer, minimum: 1, maximum: 100000000 }
+        multipart/form-data:
+          schema:
+            type: object
+            required: [spent_on, description, amount]
+            properties:
+              spent_on: { type: string, format: date, description: Hari ini atau sebelumnya. }
+              description: { type: string, maxLength: 255 }
+              category: { $ref: '#/components/schemas/ExpenseCategory' }
+              amount: { type: integer, minimum: 1, maximum: 100000000 }
+              receipt: { type: string, format: binary, description: Foto nota (JPG/PNG/WEBP) atau PDF, maks 5 MB. }
+              remove_receipt: { type: boolean, description: Hapus nota yang tersimpan. }
+    BankAccountInput:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            required: [bank_name]
+            description: Wajib isi `account_number` atau unggah gambar QRIS.
+            properties:
+              bank_name: { type: string, maxLength: 60, example: BCA }
+              account_number: { type: string, maxLength: 60 }
+              account_name: { type: string, maxLength: 100 }
+              qris: { type: string, format: binary, description: 'Gambar, maks 3 MB.' }
+              remove_qris: { type: boolean }
+              qris_payload: { type: string, description: 'Isi QRIS statis hasil scan (diawali 000201). Wajib dikirim ulang saat mengganti gambar QRIS, kalau tidak QRIS dinamis dimatikan.' }
+              position: { type: integer, minimum: 0, maximum: 999, description: Urutan tampil. }
+              is_active: { type: boolean }
+
+  responses:
+    Message:
+      description: Berhasil
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    Unauthorized:
+      description: Token tidak ada atau tidak valid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+          example: { message: Unauthenticated. }
+    NotFound:
+      description: Data tidak ditemukan
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    Conflict:
+      description: Ditolak karena aturan bisnis
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+          example: { message: 'Rumah A-7 sudah punya catatan iuran, jadi tidak bisa dihapus. Nonaktifkan saja kalau sudah pindah.' }
+    TooManyRequests:
+      description: Terlalu banyak request
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    ValidationError:
+      description: Validasi gagal
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ValidationError' }
+    RecordResult:
+      description: Hasil pencatatan
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string }
+              created: { type: array, items: { type: string }, example: [Januari 2026, Februari 2026] }
+              skipped: { type: array, items: { type: string } }
+    SubmissionResult:
+      description: Bukti bayar
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/PaymentSubmission' }
+              message: { type: string }
+    PostResult:
+      description: Kabar
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/Post' }
+              message: { type: string }
+    HouseholdResult:
+      description: Rumah
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/Household' }
+              message: { type: string }
+    HouseholdMemberResult:
+      description: Anggota keluarga
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/HouseholdMember' }
+              message: { type: string }
+    DuesTypeResult:
+      description: Jenis iuran
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/DuesType' }
+              message: { type: string }
+    ExpenseResult:
+      description: Pengeluaran
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/Expense' }
+              message: { type: string }
+    BankAccountResult:
+      description: Rekening
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/BankAccount' }
+              message: { type: string }
+
+  schemas:
+    Message:
+      type: object
+      properties:
+        message: { type: string }
+    ValidationError:
+      type: object
+      properties:
+        message: { type: string, example: Centang minimal satu bulan yang dibayar. }
+        errors:
+          type: object
+          additionalProperties: { type: array, items: { type: string } }
+          example: { periods: [Centang minimal satu bulan yang dibayar.] }
+    Paginated:
+      type: object
+      properties:
+        links:
+          type: object
+          properties:
+            first: { type: ['string', 'null'] }
+            last: { type: ['string', 'null'] }
+            prev: { type: ['string', 'null'] }
+            next: { type: ['string', 'null'] }
+        meta:
+          type: object
+          properties:
+            current_page: { type: integer }
+            from: { type: ['integer', 'null'] }
+            last_page: { type: integer }
+            per_page: { type: integer }
+            to: { type: ['integer', 'null'] }
+            total: { type: integer }
+    Settings:
+      type: object
+      properties:
+        site_name: { type: string, example: RT 04 Griya Asri }
+        site_tagline: { type: string }
+        address: { type: string }
+        treasurer_contact: { type: string }
+        payment_info: { type: string }
+        chairman_name: { type: string, description: Nama ketua RT untuk tanda tangan surat dan laporan. }
+        treasurer_name: { type: string, description: Nama bendahara untuk tanda tangan laporan kas. }
+        letter_code: { type: string, example: RT.04/RW.07, description: Bagian tengah nomor surat pengantar. }
+    PostCategory:
+      type: string
+      enum: [pengumuman, berita, kegiatan, iuran]
+    Frequency:
+      type: string
+      enum: [bulanan, sekali]
+      description: '`bulanan` = tiap bulan, `sekali` = sekali bayar.'
+    SubmissionStatus:
+      type: string
+      enum: [menunggu, diterima, ditolak]
+    DuesStatus:
+      type: string
+      enum: [paid, pending, unpaid, not_applicable]
+      description: '`paid` = lunas, `pending` = menunggu konfirmasi, `unpaid` = belum bayar, `not_applicable` = bulan sebelum iuran mulai berlaku (`starts_on`).'
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string, description: Hanya untuk request yang login. }
+        created_at: { type: string, format: date-time, description: Hanya untuk request yang login. }
+    Post:
+      type: object
+      properties:
+        id: { type: integer }
+        slug: { type: string }
+        title: { type: string }
+        category: { $ref: '#/components/schemas/PostCategory' }
+        category_label: { type: string }
+        excerpt: { type: string, description: 'Teks polos, maks 160 karakter.' }
+        body: { type: string, description: Sumber Markdown. }
+        body_html: { type: string, description: 'Markdown yang sudah dirender ke HTML (HTML mentah di-escape).' }
+        image_url: { type: ['string', 'null'] }
+        popup_image_url: { type: ['string', 'null'] }
+        event_starts_at: { type: ['string', 'null'], format: date-time }
+        event_location: { type: ['string', 'null'] }
+        is_pinned: { type: boolean }
+        is_popup: { type: boolean }
+        is_published: { type: boolean }
+        published_at: { type: ['string', 'null'], format: date-time }
+        author: { $ref: '#/components/schemas/User' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    PostInput:
+      type: object
+      required: [title, category, body, action]
+      properties:
+        title: { type: string, maxLength: 160 }
+        category: { $ref: '#/components/schemas/PostCategory' }
+        body: { type: string, maxLength: 20000, description: Markdown. }
+        action: { type: string, enum: [publish, draft], description: '`draft` menurunkan dari tampilan warga; `publish` mempertahankan waktu terbit awal kalau sudah pernah terbit.' }
+        event_starts_at: { type: string, format: date-time, description: Wajib kalau kategori `kegiatan`. }
+        event_location: { type: string, maxLength: 160 }
+        is_pinned: { type: boolean }
+        is_popup: { type: boolean }
+        image: { type: string, format: binary, description: 'Gambar, maks 3 MB (hanya multipart).' }
+        remove_image: { type: boolean }
+        popup_image: { type: string, format: binary, description: 'Gambar, maks 4 MB (hanya multipart).' }
+        remove_popup_image: { type: boolean }
+    Household:
+      type: object
+      properties:
+        id: { type: integer }
+        number: { type: string, example: A-7 }
+        head_name: { type: string, example: Pak Budi }
+        label: { type: string, example: A-7 · Pak Budi }
+        is_active: { type: boolean }
+        occupancy_status: { type: string, enum: [pemilik, kontrak], example: pemilik }
+        occupancy_label: { type: string, example: Pemilik }
+        unique_code: { type: integer, example: 7, description: Angka unik rumah (1–999) yang ditambahkan ke nominal QRIS dinamis. }
+        phone: { type: ['string', 'null'], description: Khusus pengurus. }
+        note: { type: ['string', 'null'], description: Khusus pengurus. }
+        kk_number: { type: ['string', 'null'], description: Khusus pengurus. }
+        payments_count: { type: integer, description: Khusus daftar/detail pengurus. }
+        members_count: { type: integer, description: Khusus daftar/detail pengurus. }
+    HouseholdMember:
+      type: object
+      properties:
+        id: { type: integer }
+        household_id: { type: integer }
+        nik: { type: ['string', 'null'] }
+        name: { type: string }
+        gender: { type: ['string', 'null'], enum: [L, P, null] }
+        birth_place: { type: ['string', 'null'] }
+        birth_date: { type: ['string', 'null'], format: date }
+        religion: { type: ['string', 'null'] }
+        education: { type: ['string', 'null'] }
+        job: { type: ['string', 'null'] }
+        marital_status: { type: ['string', 'null'] }
+        family_relation: { type: ['string', 'null'] }
+        occupancy_status: { type: ['string', 'null'], enum: [pemilik, kontrak, null] }
+        phone: { type: ['string', 'null'] }
+    DuesType:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string, example: Iuran Keamanan }
+        amount: { type: integer, example: 25000 }
+        frequency: { $ref: '#/components/schemas/Frequency' }
+        is_monthly: { type: boolean }
+        starts_on: { type: ['string', 'null'], example: '2026-01', description: YYYY-MM }
+        due_on: { type: ['string', 'null'], format: date }
+        description: { type: ['string', 'null'] }
+        is_active: { type: boolean }
+        payments_count: { type: integer, description: Khusus pengurus. }
+        payments_sum_amount: { type: integer, description: Khusus pengurus. }
+    BankAccount:
+      type: object
+      properties:
+        id: { type: integer }
+        bank_name: { type: string, example: BCA }
+        account_number: { type: ['string', 'null'] }
+        account_name: { type: ['string', 'null'] }
+        label: { type: string, example: BCA · 1234567890 }
+        qris_url: { type: ['string', 'null'] }
+        qris_payload: { type: ['string', 'null'], description: Isi QRIS statis (EMVCo). Dipakai untuk membuat QRIS dinamis di aplikasi. }
+        has_dynamic_qris: { type: boolean, description: 'true kalau qris_payload valid; aplikasi sebaiknya membuat QRIS dinamis dengan nominal = total iuran + unique_code rumah.' }
+        is_active: { type: boolean }
+        position: { type: integer }
+    Expense:
+      type: object
+      properties:
+        id: { type: integer }
+        spent_on: { type: string, format: date }
+        description: { type: string }
+        category: { $ref: '#/components/schemas/ExpenseCategory' }
+        category_label: { type: string, example: Kebersihan & sampah }
+        amount: { type: integer }
+        receipt_url: { type: ['string', 'null'], description: URL publik foto nota. }
+        recorder: { $ref: '#/components/schemas/User' }
+    ExpenseCategory:
+      type: string
+      enum: [kebersihan, keamanan, perbaikan, kegiatan, sosial, operasional, lainnya]
+      description: Default `lainnya` kalau tidak dikirim.
+    Payment:
+      type: object
+      properties:
+        id: { type: integer }
+        household_id: { type: integer }
+        dues_type_id: { type: integer }
+        period: { type: ['string', 'null'], example: '2026-09' }
+        period_label: { type: string, example: September 2026 }
+        amount: { type: integer }
+        paid_on: { type: string, format: date }
+        method: { type: string, enum: [tunai, transfer] }
+        method_label: { type: string }
+        note: { type: ['string', 'null'], description: Khusus pengurus. }
+        payment_submission_id: { type: ['integer', 'null'], description: Khusus pengurus. }
+        household: { $ref: '#/components/schemas/Household' }
+        dues_type: { $ref: '#/components/schemas/DuesType' }
+        recorder: { $ref: '#/components/schemas/User' }
+        created_at: { type: string, format: date-time }
+    DuesCell:
+      type: object
+      properties:
+        period: { type: ['string', 'null'], example: '2026-09' }
+        period_label: { type: string, example: September 2026 }
+        status: { $ref: '#/components/schemas/DuesStatus' }
+        payment:
+          oneOf:
+            - $ref: '#/components/schemas/Payment'
+            - type: 'null'
+    PaymentSubmission:
+      type: object
+      properties:
+        id: { type: integer, description: Khusus pengurus. }
+        code: { type: string, example: K7M2QX9P }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        status_label: { type: string }
+        is_one_time: { type: boolean }
+        periods: { type: array, items: { type: string } }
+        periods_label: { type: string, example: 'Jan 2026, Feb 2026' }
+        approved_periods: { type: ['array', 'null'], items: { type: string } }
+        declined_periods: { type: array, items: { type: string }, description: Bulan yang tidak diterima saat diterima sebagian. }
+        is_partial: { type: boolean }
+        unit_amount: { type: integer }
+        total: { type: integer, description: Total iuran tanpa kode unik. }
+        unique_code: { type: integer, description: Kode unik rumah yang ditambahkan ke nominal QRIS. 0 kalau rekening tidak memakai QRIS dinamis. }
+        transfer_total: { type: integer, description: Nominal yang seharusnya masuk ke rekening (total + unique_code). }
+        accepted_total: { type: integer }
+        payer_name: { type: ['string', 'null'] }
+        phone: { type: ['string', 'null'], description: Khusus pengurus. }
+        note: { type: ['string', 'null'] }
+        reject_reason: { type: ['string', 'null'] }
+        reviewed_at: { type: ['string', 'null'], format: date-time }
+        proof_url: { type: string, description: Khusus pengurus. Butuh token. }
+        household: { $ref: '#/components/schemas/Household' }
+        dues_type: { $ref: '#/components/schemas/DuesType' }
+        bank_account: { $ref: '#/components/schemas/BankAccount' }
+        reviewer: { $ref: '#/components/schemas/User' }
+        created_at: { type: string, format: date-time }
